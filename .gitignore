@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Scripts temporales / debug
+setup_repo.py
+
+# Archivos de log y output temporales
+*.txt
+*.bat
+
+# Claude
+.claude/
+
+# Entornos virtuales
+.venv/
+env/
