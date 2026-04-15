@@ -162,56 +162,88 @@ df["diferencia"] = df["maximaMoraTarjeta"] - df["mora_ref"]
 df = df.merge(catalogo_tarjeta, on="Identificacion", how="left")
 df["Numeros de Producto"] = df["Numeros de Producto"].fillna("Sin registro en catalogo")
 
-# Tipo de tarjeta por producto (primer producto del cliente)
-def tipo_primer_producto(productos_str):
-    if productos_str == "Sin registro en catalogo":
-        return ""
-    primer = productos_str.split(",")[0].strip()
-    return tipo_tarjeta_map.get(primer, "")
+# ── Expandir: un producto por fila ────────────────────────────────────────────
 
-df["Tipo Tarjeta"] = df["Numeros de Producto"].apply(tipo_primer_producto)
+df["Numeros de Producto"] = df["Numeros de Producto"].str.split(r",\s*")
+df = df.explode("Numeros de Producto").reset_index(drop=True)
+df["Numeros de Producto"] = df["Numeros de Producto"].str.strip()
 
+# Tipo de tarjeta por producto (ahora hay una fila por producto)
+df["Tipo Tarjeta"] = df["Numeros de Producto"].apply(
+    lambda cod: tipo_tarjeta_map.get(cod, "") if cod != "Sin registro en catalogo" else ""
+)
 
-# ── Renombrar y ordenar ────────────────────────────────────────────────────────
+print(f"  Filas tras expandir productos: {len(df):,}")
+
+# ── Renombrar, agregar columnas fijas y ordenar ───────────────────────────────
 
 df = df.rename(columns={
     "identificacionDeudor": "Identificacion Deudor",
-    "maximaMoraTarjeta":    "Mora RC08 Tarjeta (dias)",
-    "mora_ref":             "Mora Max Feb RC04 (dias)",
+    "maximaMoraTarjeta":    "Mora RC08 (dias)",
+    "mora_ref":             "Mora Max (dias)",
     "diferencia":           "Diferencia (dias)",
     "fecha_rc08":           "Fecha RC08",
 })
+
+df["Cartera"]           = "Tarjeta"
+df["Fuente Referencia"] = "RC04 Febrero 2024"
+df["Fuente Producto"]   = "RC01/RC03 Febrero 2024"
+
 df = df[[
-    "Identificacion Deudor", "Fecha RC08",
-    "Mora RC08 Tarjeta (dias)", "Mora Max Feb RC04 (dias)", "Diferencia (dias)",
-    "Numeros de Producto", "Tipo Tarjeta",
+    "Identificacion Deudor",
+    "Mora RC08 (dias)",
+    "Mora Max (dias)",
+    "Diferencia (dias)",
+    "Cartera",
+    "Fecha RC08",
+    "Fuente Referencia",
+    "Numeros de Producto",
+    "Fuente Producto",
+    "Tipo Tarjeta",
 ]]
 df["Fecha RC08"] = pd.to_datetime(df["Fecha RC08"]).dt.strftime("%d/%m/%Y")
-df = df.sort_values(["Mora RC08 Tarjeta (dias)", "Identificacion Deudor"],
+df = df.sort_values(["Mora RC08 (dias)", "Identificacion Deudor"],
                     ascending=[False, True])
 
 
 # ── Resumen: maximo por cliente (Abraham busca mayor mora) ────────────────────
+# Un cliente puede tener varios productos — mostramos todos los productos del
+# cliente para la fecha en que registró su mayor mora.
+
+max_mora_por_cliente = (
+    df.groupby("Identificacion Deudor", as_index=False)["Mora RC08 (dias)"]
+    .max()
+    .rename(columns={"Mora RC08 (dias)": "_max_mora"})
+)
+
+df_top = df.merge(max_mora_por_cliente, on="Identificacion Deudor")
+df_top = df_top[df_top["Mora RC08 (dias)"] == df_top["_max_mora"]].drop(columns=["_max_mora"])
 
 top_clientes = (
-    df.sort_values("Mora RC08 Tarjeta (dias)", ascending=False)
-    .drop_duplicates(subset=["Identificacion Deudor"])
+    df_top
+    .drop_duplicates(subset=["Identificacion Deudor", "Numeros de Producto"])
+    .sort_values(["Mora RC08 (dias)", "Identificacion Deudor"],
+                 ascending=[False, True])
     [[
         "Identificacion Deudor",
-        "Mora RC08 Tarjeta (dias)", "Mora Max Feb RC04 (dias)", "Diferencia (dias)",
-        "Numeros de Producto", "Tipo Tarjeta",
+        "Mora RC08 (dias)", "Mora Max (dias)", "Diferencia (dias)",
+        "Cartera", "Fecha RC08", "Fuente Referencia",
+        "Numeros de Producto", "Fuente Producto", "Tipo Tarjeta",
     ]]
     .reset_index(drop=True)
 )
 
 # ── Resumen por fecha ─────────────────────────────────────────────────────────
+# Deduplicar por cliente × fecha antes de contar (el explode duplica filas)
+
+df_resumen_base = df.drop_duplicates(subset=["Identificacion Deudor", "Fecha RC08"])
 
 por_fecha = (
-    df.groupby("Fecha RC08", as_index=False)
+    df_resumen_base.groupby("Fecha RC08", as_index=False)
     .agg(
         Clientes=("Identificacion Deudor", "count"),
-        Mora_Max=("Mora RC08 Tarjeta (dias)", "max"),
-        Mora_Prom=("Mora RC08 Tarjeta (dias)", "mean"),
+        Mora_Max=("Mora RC08 (dias)", "max"),
+        Mora_Prom=("Mora RC08 (dias)", "mean"),
         Casos_Mayor_31=("Diferencia (dias)", lambda x: (x > 31).sum()),
     )
     .rename(columns={
@@ -237,7 +269,7 @@ print(f"\n{'='*60}")
 print(f"CONSOLIDADO TARJETA MARZO 2024")
 print(f"  Total filas (cliente x dia):  {len(df):,}")
 print(f"  Clientes unicos:              {df['Identificacion Deudor'].nunique():,}")
-print(f"  Mora maxima observada:        {df['Mora RC08 Tarjeta (dias)'].max():.0f} dias")
+print(f"  Mora maxima observada:        {df['Mora RC08 (dias)'].max():.0f} dias")
 print(f"  Casos con diferencia > 31d:   {(df['Diferencia (dias)'] > 31).sum():,}")
 
 
@@ -302,15 +334,19 @@ def colorear_mora(ws, col_mora=3, col_dif=5):
 
 wb = load_workbook(SALIDA)
 
+# Columnas: Identificacion, Mora RC08, Mora Max, Diferencia, Cartera,
+#           Fecha RC08, Fuente Referencia, Numeros Producto, Fuente Producto, Tipo Tarjeta
+ANCHOS_DETALLE = [20, 16, 16, 16, 12, 14, 22, 38, 22, 18]
+
 # ── Hoja: Mayor Mora por Cliente ──────────────────────────────────────────────
 ws1 = wb["Mayor Mora por Cliente"]
-encabezado(ws1, [20, 22, 22, 20, 20, 42, 18])
+encabezado(ws1, ANCHOS_DETALLE)
 colorear_mora(ws1, col_mora=2, col_dif=4)
 
 # ── Hoja: Todos los Casos ─────────────────────────────────────────────────────
 ws2 = wb["Todos los Casos"]
-encabezado(ws2, [20, 14, 22, 22, 18, 42, 18])
-colorear_mora(ws2, col_mora=3, col_dif=5)
+encabezado(ws2, ANCHOS_DETALLE)
+colorear_mora(ws2, col_mora=2, col_dif=4)
 
 # ── Hoja: Resumen por Fecha ───────────────────────────────────────────────────
 ws3 = wb["Resumen por Fecha"]
@@ -373,7 +409,7 @@ fila_g(f, "Todos los Casos",        "Un registro por cliente × dia. Cada aparic
 fila_g(f, "Resumen por Fecha",      "Cantidad de clientes con mora, mora maxima y promedio por dia de Marzo."); f += 1
 
 seccion_g(f, "COLUMNAS CLAVE"); f += 1
-fila_g(f, "Mora RC08 Tarjeta (dias)",  "Valor de maximaMoraTarjeta en el RC08 de esa fecha."); f += 1
+fila_g(f, "Mora RC08 (dias)",  "Valor de maximaMoraTarjeta en el RC08 de esa fecha."); f += 1
 fila_g(f, "Mora Max Feb RC04 (dias)",  "Mayor mora del cliente en RC04 Febrero (referencia SB)."); f += 1
 fila_g(f, "Diferencia (dias)",         "RC08 Marzo menos referencia Feb. Valores > 31 resaltados."); f += 1
 fila_g(f, "Numeros de Producto",       "Codigos de credito Tarjeta del cliente (RC01 E/T + RC03 Feb)."); f += 1
