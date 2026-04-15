@@ -14,6 +14,11 @@ Para cambiar de mes, editar configuracion.py (solo 3 lineas).
 """
 
 import sys
+from pathlib import Path
+
+# Agregar carpeta reportes/ al path para importar los modulos
+sys.path.insert(0, str(Path(__file__).parent / "reportes"))
+
 import configuracion as cfg
 
 print("=" * 60)
