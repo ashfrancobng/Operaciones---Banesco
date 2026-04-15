@@ -6,10 +6,17 @@ Criterio Francely:
   Prestamos (Comercial, Consumo, Hipotecario) -> MAX(dias) del cliente en RC02
   Tarjeta                                     -> MAX(dias) del cliente en RC04
 
-v4: Agrega columna "Numeros de Producto" con los codigos de credito
-    asociados al deudor en cada cartera (fuente: RC01/RC03 febrero 2024).
+v4:
+  - Agrega columna "Numeros de Producto" (fuente: RC01/RC03 febrero 2024).
+  - Normaliza identificaciones eliminando prefijos de letras (US, PR, RD, etc.)
+    antes del cruce, para evitar falsos positivos cuando el mismo cliente
+    aparece con diferentes prefijos en RC08 vs RC01/RC02.
+    Ej: US567745752 y PR567745752 son el mismo cliente -> se unen correctamente.
+  - Incluye Nombre Cliente en el resultado.
+  - Seleccion de columnas explicita para evitar errores por orden.
 """
 
+import re
 import pandas as pd
 import glob
 import os
@@ -29,17 +36,36 @@ SALIDA_DETALLE      = str(_BASE / "resultados" / "inconsistencias_mora_v4.xlsx")
 SALIDA_PRESENTACION = str(_BASE / "resultados" / "presentacion_v4.xlsx")
 UMBRAL_DIAS         = 31
 
+
+def normalizar_id(id_str):
+    """Elimina prefijos de letras de identificaciones (max 3 letras al inicio).
+    US567745752   -> 567745752
+    PR567745752   -> 567745752
+    402-1234567-8 -> 402-1234567-8  (cedulas con guiones no se afectan)
+    1-12-34567-8  -> 1-12-34567-8   (RNC no se afecta)
+    """
+    s = str(id_str).strip()
+    return re.sub(r'^[A-Za-z]{1,3}(?=\d)', '', s)
+
+
 # ── Cargar enero 2024 y separar por archivo ──────────────────────────────────
 
 print("Cargando archivo consolidado enero 2024...")
 enero = pd.read_excel(
     ARCHIVO_ENERO,
     header=0,
-    usecols=["Identificacion", "dias", "ARCHIVO"]
+    usecols=["Identificacion", "Nombre Cliente", "dias", "ARCHIVO"]
 )
-enero["Identificacion"] = enero["Identificacion"].astype(str).str.strip()
-enero["dias"] = pd.to_numeric(enero["dias"], errors="coerce").fillna(0)
+enero["Identificacion"] = enero["Identificacion"].astype(str).str.strip().apply(normalizar_id)
+enero["dias"]   = pd.to_numeric(enero["dias"], errors="coerce").fillna(0)
 enero["ARCHIVO"] = enero["ARCHIVO"].astype(str).str.strip().str.upper()
+
+# Tabla id normalizado -> Nombre Cliente
+nombres = (
+    enero[["Identificacion", "Nombre Cliente"]]
+    .drop_duplicates(subset="Identificacion", keep="first")
+    .set_index("Identificacion")["Nombre Cliente"]
+)
 
 mora_rc02 = (
     enero[enero["ARCHIVO"] == "RC02"]
@@ -62,13 +88,13 @@ print(f"  Clientes con referencia RC04 (tarjeta):   {len(mora_rc04):,}")
 print("\nCargando catalogos de productos (RC01 y RC03)...")
 
 rc01 = pd.read_excel(ARCHIVO_RC01, usecols=["Identificacion", "CodigoCredito", "TipodeCredito"])
-rc01["Identificacion"]  = rc01["Identificacion"].astype(str).str.strip()
+rc01["Identificacion"]  = rc01["Identificacion"].astype(str).str.strip().apply(normalizar_id)
 rc01["CodigoCredito"]   = rc01["CodigoCredito"].astype(str).str.strip()
 rc01["TipodeCredito"]   = rc01["TipodeCredito"].astype(str).str.strip().str.upper()
 
 rc03 = pd.read_excel(ARCHIVO_RC03, usecols=["IDENTIFICACION", "CODIGO_CREDITO"])
 rc03 = rc03.rename(columns={"IDENTIFICACION": "Identificacion", "CODIGO_CREDITO": "CodigoCredito"})
-rc03["Identificacion"] = rc03["Identificacion"].astype(str).str.strip()
+rc03["Identificacion"] = rc03["Identificacion"].astype(str).str.strip().apply(normalizar_id)
 rc03["CodigoCredito"]  = rc03["CodigoCredito"].astype(str).str.strip()
 
 def productos_agrupados(df_cat):
@@ -97,6 +123,38 @@ catalogo_productos = pd.concat(
 )
 
 print(f"  RC01: {len(rc01):,} registros  |  RC03: {len(rc03):,} registros")
+
+# ── Fallback: consolidado enero 2024 para deudores sin RC03 ──────────────────
+# Consumo  -> creditos donde ARCHIVO="RC02" en enero
+# Tarjeta  -> creditos donde ARCHIVO="RC04" en enero
+
+print("Cargando fallback enero 2024 (Credito por Identificacion)...")
+enero_cat = pd.read_excel(
+    ARCHIVO_ENERO,
+    usecols=["Identificacion", "Credito", "ARCHIVO"]
+)
+enero_cat["Identificacion"] = enero_cat["Identificacion"].astype(str).str.strip().apply(normalizar_id)
+enero_cat["Credito"]        = enero_cat["Credito"].astype(str).str.strip()
+enero_cat["ARCHIVO"]        = enero_cat["ARCHIVO"].astype(str).str.strip().str.upper()
+
+def fallback_agrupados(df_cat, archivo_filtro):
+    """Agrupa creditos del consolidado enero para la cartera indicada."""
+    sub = df_cat[df_cat["ARCHIVO"] == archivo_filtro]
+    return (
+        sub.groupby("Identificacion")["Credito"]
+        .apply(lambda x: ", ".join(sorted(set(x.dropna()))) + " (Fuente: Enero 2024)")
+        .reset_index()
+        .rename(columns={"Credito": "Numeros de Producto"})
+    )
+
+fallback_consumo = fallback_agrupados(enero_cat, "RC02")
+fallback_consumo["_cartera"] = "Consumo"
+fallback_tarjeta = fallback_agrupados(enero_cat, "RC04")
+fallback_tarjeta["_cartera"] = "Tarjeta"
+
+fallback_productos = pd.concat([fallback_consumo, fallback_tarjeta], ignore_index=True)
+print(f"  Fallback Consumo (RC02 ene): {len(fallback_consumo):,} deudores")
+print(f"  Fallback Tarjeta (RC04 ene): {len(fallback_tarjeta):,} deudores")
 
 # ── Mapeo RC08 columna -> referencia mensual ─────────────────────────────────
 
@@ -130,15 +188,17 @@ for ruta in archivos_rc08:
                 continue
 
             sub = rc08[["identificacionDeudor", col_rc08]].copy()
-            sub.columns = ["Identificacion", "mora_rc08"]
-            sub["mora_rc08"] = pd.to_numeric(sub["mora_rc08"], errors="coerce").fillna(0)
+            sub.columns = ["Identificacion_orig", "mora_rc08"]
+            sub["mora_rc08"]    = pd.to_numeric(sub["mora_rc08"], errors="coerce").fillna(0)
+            sub["Identificacion"] = sub["Identificacion_orig"].apply(normalizar_id)
 
             merged = sub.merge(mora_ref, on="Identificacion", how="left")
-            merged["mora_ref"] = merged["mora_ref"].fillna(0)
-            merged["diferencia"] = merged["mora_rc08"] - merged["mora_ref"]
-            merged["cartera"] = cartera
-            merged["fecha_rc08"] = fecha
+            merged["mora_ref"]          = merged["mora_ref"].fillna(0)
+            merged["diferencia"]        = merged["mora_rc08"] - merged["mora_ref"]
+            merged["cartera"]           = cartera
+            merged["fecha_rc08"]        = fecha
             merged["fuente_referencia"] = "RC04" if cartera == "Tarjeta" else "RC02"
+            merged["nombre_cliente"]    = merged["Identificacion"].map(nombres).fillna("Sin registro")
 
             inconsistentes = merged[merged["diferencia"] > UMBRAL_DIAS].copy()
             dia_total += len(inconsistentes)
@@ -153,7 +213,7 @@ for ruta in archivos_rc08:
 
 df = pd.concat(resultados, ignore_index=True)
 
-# Unir con catalogo de productos por Identificacion + cartera
+# Unir con catalogo principal usando id normalizado
 df = df.merge(
     catalogo_productos,
     left_on=["Identificacion", "cartera"],
@@ -161,18 +221,32 @@ df = df.merge(
     how="left"
 ).drop(columns=["_cartera"])
 
+# Fallback enero 2024 para filas sin producto en RC03 (Consumo y Tarjeta)
+mask_sin = df["Numeros de Producto"].isna()
+if mask_sin.any():
+    df_sin = df.loc[mask_sin, ["Identificacion", "cartera"]].merge(
+        fallback_productos,
+        left_on=["Identificacion", "cartera"],
+        right_on=["Identificacion", "_cartera"],
+        how="left"
+    ).drop(columns=["_cartera"])["Numeros de Producto"]
+    df_sin.index = df.loc[mask_sin].index
+    df.loc[mask_sin, "Numeros de Producto"] = df_sin
+
+recuperados = mask_sin.sum() - df["Numeros de Producto"].isna().sum()
+print(f"\n  Recuperados con fallback enero 2024: {recuperados:,}")
+
 df["Numeros de Producto"] = df["Numeros de Producto"].fillna("Sin registro en catalogo")
 
+df = df[[
+    "Identificacion_orig", "nombre_cliente", "mora_rc08", "mora_ref",
+    "diferencia", "cartera", "fecha_rc08", "fuente_referencia", "Numeros de Producto"
+]]
 df = df.sort_values(["cartera", "diferencia"], ascending=[True, False])
 df.columns = [
-    "Identificacion Deudor",
-    "Mora RC08 (dias)",
-    "Mora Max Enero (dias)",
-    "Diferencia (dias)",
-    "Cartera",
-    "Fecha RC08",
-    "Fuente Referencia",
-    "Numeros de Producto",
+    "Identificacion Deudor", "Nombre Cliente", "Mora RC08 (dias)",
+    "Mora Max Enero (dias)", "Diferencia (dias)", "Cartera",
+    "Fecha RC08", "Fuente Referencia", "Numeros de Producto",
 ]
 
 print(f"\n{'='*55}")
@@ -308,7 +382,7 @@ ws_g.column_dimensions["B"].width = 70
 
 ws_g.merge_cells("A1:B1")
 c = ws_g["A1"]
-c.value = "GUIA — Analisis de Inconsistencias de Mora con Numeros de Producto (IDD-20251114194324)"
+c.value = "GUIA — Analisis de Inconsistencias de Mora con Numeros de Producto (IDD-20251114194324) | v4.1: fallback Enero 2024"
 c.font = Font(name="Arial", size=13, bold=True, color=BLANC)
 c.fill = PatternFill("solid", fgColor=AZUL)
 c.alignment = Alignment(horizontal="center", vertical="center")
@@ -327,14 +401,16 @@ secciones = [
     ("NUMEROS DE PRODUCTO", AZUL2, None, None),
     (None, None, "Fuente Comercial / Hipotecaria", "RC01 FEBRERO 2024 — campo CodigoCredito"),
     (None, None, "Fuente Consumo / Tarjeta", "RC03 FEBRERO 2024 — campo CODIGO_CREDITO"),
-    (None, None, "Formato", "Si el deudor tiene varios productos en la cartera, aparecen separados por coma."),
+    (None, None, "Fallback Consumo / Tarjeta", "Si el deudor NO aparece en RC03 Feb, se busca en el Consolidado Enero 2024 (RC02=Consumo, RC04=Tarjeta). Estos casos se identifican con la leyenda '(Fuente: Enero 2024)' en la columna Numeros de Producto."),
+    (None, None, "Formato", "Si el deudor tiene varios productos en la cartera, aparecen separados por coma. Los recuperados del fallback incluyen la leyenda '(Fuente: Enero 2024)'."),
     ("HOJAS", AZUL2, None, None),
     (None, None, "Resumen Ejecutivo", "Totales por cartera: cantidad, diferencia maxima y promedio."),
     (None, None, "Top 100 Casos Criticos", "Los 100 deudores con mayor diferencia. ROJO >= 300 dias, NARANJA >= 150 dias."),
     (None, None, "Top 25 por Cartera", "Los 25 peores casos de cada cartera."),
     (None, None, "Casos por Fecha", "Cantidad de inconsistencias por dia de febrero 2024."),
     ("COLUMNAS PRINCIPALES", AZUL2, None, None),
-    (None, None, "Identificacion Deudor", "Cedula o RNC del cliente."),
+    (None, None, "Identificacion Deudor", "Cedula o RNC del cliente (formato original del RC08)."),
+    (None, None, "Nombre Cliente", "Nombre segun el consolidado enero. 'Sin registro' si no aparece en el catalogo."),
     (None, None, "Mora RC08 (dias)", "Mora maxima reportada en el RC08 para esa cartera."),
     (None, None, "Mora Max Enero (dias)", "Mayor mora del cliente en RC02 o RC04 de enero 2024."),
     (None, None, "Diferencia (dias)", "RC08 menos referencia enero. Solo valores > 31 dias."),
@@ -376,11 +452,13 @@ for c in ws_res[ultima]:
     c.font = Font(bold=True, color=BLANC, name="Arial", size=10)
     c.fill = PatternFill("solid", fgColor=AZUL)
 
-# Top 100 y Top 25: 8 columnas ahora (agrego Numeros de Producto)
+# Top 100 y Top 25: 9 columnas (Identificacion, Nombre Cliente, Mora RC08,
+# Mora Max Enero, Diferencia, Cartera, Fecha RC08, Fuente Referencia, Numeros Producto)
+# Diferencia (dias) esta en la columna 5
 for sn in ["Top 100 Casos Criticos", "Top 25 por Cartera"]:
     ws = wb[sn]
-    fmt(ws, [14, 22, 16, 20, 16, 14, 16, 50])
-    colorear_diferencias(ws, col_dif=4)
+    fmt(ws, [22, 28, 18, 22, 16, 14, 14, 16, 50])
+    colorear_diferencias(ws, col_dif=5)
 
 fmt(wb["Casos por Fecha"], [14, 16, 14, 14])
 
